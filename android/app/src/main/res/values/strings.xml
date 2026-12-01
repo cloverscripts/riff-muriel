@@ -4,4 +4,18 @@
     <string name="title_activity_main">Muriel</string>
     <string name="package_name">io.github.cloverscripts.muriel</string>
     <string name="custom_url_scheme">io.github.cloverscripts.muriel</string>
+
+    <!-- Android Auto (auto.MurielAutoMediaService) -->
+    <string name="auto_favorites">Favorites</string>
+    <string name="auto_playlists">Playlists</string>
+    <string name="auto_recent">Recent</string>
+    <string name="auto_queue">Queue</string>
+    <string name="auto_shuffle_play">Shuffle play</string>
+    <string name="auto_songs_range">Songs %1$d–%2$d</string>
+    <plurals name="auto_song_count">
+        <item quantity="one">%d song</item>
+        <item quantity="other">%d songs</item>
+    </plurals>
+    <!-- the car asked for a song while Muriel was closed on the phone -->
+    <string name="auto_open_phone">Open Muriel on your phone to start playing</string>
 </resources>

@@ -8,9 +8,9 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
 import android.content.IntentFilter;
 import android.media.AudioManager;
-import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -18,6 +18,7 @@ import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -44,10 +45,16 @@ import com.getcapacitor.annotation.PermissionCallback;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import io.github.cloverscripts.muriel.auto.ArtworkProvider;
+import io.github.cloverscripts.muriel.auto.MurielAutoMediaService;
 
 /**
  * The phone's "now playing" controls for Android: a media session plus a playback notification, so
@@ -61,6 +68,9 @@ import java.util.concurrent.Executors;
  * the page reports that as "loading", and the app stays in the foreground and awake for it.
  *
  * Android 16+ can also show the song as a "Live Update" (the island): see postIsland.
+ *
+ * Android Auto uses the same media session (auto.MurielAutoMediaService hands it to the car), so the car's buttons,
+ * the songs picked from its lists and its voice search all come here and go to the page as "action" events too.
  */
 @CapacitorPlugin(
         name = "MurielMedia",
@@ -96,6 +106,16 @@ public class MediaControlsPlugin extends Plugin {
     // a song is playing or the next one is on its way
     static volatile boolean playing;
 
+    // One media session for the whole app. Android Auto can start Muriel's process without its page (the app was
+    // closed), so the session doesn't belong to the plugin: it is there before the page, and stays if the page goes.
+    private static MediaSessionCompat sharedSession;
+    // a song picked in the car while the page wasn't there: played once it is (load)
+    private static JSObject pendingCommand;
+    // what the car or a headset asks for that starts playback (see start)
+    private static final Set<String> STARTS = new HashSet<>(Arrays.asList(
+            "play", "next", "prev", "playMediaId", "playFromSearch", "skipToQueueItem"));
+    static final String CUSTOM_FAVORITE = "io.github.cloverscripts.muriel.FAVORITE";
+
     private MediaSessionCompat session;
     private final ExecutorService artLoader = Executors.newSingleThreadExecutor();
     private String title = "";
@@ -109,6 +129,14 @@ public class MediaControlsPlugin extends Plugin {
     static final String CUSTOM_REPEAT = "io.github.cloverscripts.muriel.REPEAT";
     private boolean shuffle;
     private String repeat = "off"; // "off", "all" (the playlist) or "one" (the song)
+    // the heart in Android Auto (and beside the other buttons where there is room)
+    private boolean favorite;
+    // the current song's place in the queue, which the car's queue list marks
+    private int queueIndex = -1;
+    // the line of the lyrics being sung, shown in place of the artist (and the next one in place of the album) where
+    // the song's details are shown: the car's screen, the lock screen. The notification keeps the artist.
+    private String lyricLine = "";
+    private String lyricNext = "";
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -148,22 +176,106 @@ public class MediaControlsPlugin extends Plugin {
         }
         // one left by an app that was stopped without cleaning up
         try { ctx.getSystemService(NotificationManager.class).cancel(ISLAND_ID); } catch (Exception ignored) {}
-        session = new MediaSessionCompat(ctx, "Muriel");
-        session.setCallback(new MediaSessionCompat.Callback() {
-            @Override public void onPlay() { start("play"); }
-            @Override public void onPause() { send("pause", -1); }
-            @Override public void onStop() { send("pause", -1); }
-            @Override public void onSkipToNext() { start("next"); }
-            @Override public void onSkipToPrevious() { start("prev"); }
-            @Override public void onSeekTo(long pos) { send("seek", pos / 1000.0); }
-            @Override public void onCustomAction(String action, android.os.Bundle extras) {
-                if (CUSTOM_SHUFFLE.equals(action)) send("shuffle", -1);
-                else if (CUSTOM_REPEAT.equals(action)) send("repeat", -1);
-            }
-        });
+        session = session(ctx);
         try {
             ContextCompat.registerReceiver(ctx, noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_EXPORTED);
             noisyRegistered = true;
+        } catch (Exception ignored) {}
+        // picked in the car before the page was there: it plays now (kept until the page listens)
+        JSObject pending = pendingCommand;
+        pendingCommand = null;
+        if (pending != null) {
+            prepareStart();
+            notifyListeners("action", pending, true);
+        }
+    }
+
+    /** The app's media session, made the first time it is asked for (by the plugin or by Android Auto). */
+    public static synchronized MediaSessionCompat session(Context ctx) {
+        if (sharedSession != null) return sharedSession;
+        Context app = ctx.getApplicationContext();
+        MediaSessionCompat s = new MediaSessionCompat(app, "Muriel");
+        // the car's and the system player's "open the app"
+        s.setSessionActivity(openApp(app));
+        s.setCallback(new MediaSessionCompat.Callback() {
+            @Override public void onPlay() { command(app, "play", null); }
+            @Override public void onPause() { command(app, "pause", null); }
+            @Override public void onStop() { command(app, "pause", null); }
+            @Override public void onSkipToNext() { command(app, "next", null); }
+            @Override public void onSkipToPrevious() { command(app, "prev", null); }
+            @Override public void onSeekTo(long pos) {
+                JSObject d = new JSObject();
+                d.put("position", pos / 1000.0);
+                command(app, "seek", d);
+            }
+            @Override public void onCustomAction(String action, Bundle extras) {
+                if (CUSTOM_SHUFFLE.equals(action)) command(app, "shuffle", null);
+                else if (CUSTOM_REPEAT.equals(action)) command(app, "repeat", null);
+                else if (CUSTOM_FAVORITE.equals(action)) command(app, "favorite", null);
+            }
+            // a song (or Shuffle play) picked in the car's lists: see auto.MediaIds
+            @Override public void onPlayFromMediaId(String mediaId, Bundle extras) {
+                JSObject d = new JSObject();
+                d.put("mediaId", mediaId);
+                command(app, "playMediaId", d);
+            }
+            // "Play ... on Muriel" said to the Assistant; an empty query means "play some music"
+            @Override public void onPlayFromSearch(String query, Bundle extras) {
+                JSObject d = new JSObject();
+                d.put("query", query == null ? "" : query);
+                command(app, "playFromSearch", d);
+            }
+            // a song in the car's queue list: its id is its place in the queue
+            @Override public void onSkipToQueueItem(long id) {
+                JSObject d = new JSObject();
+                d.put("index", id);
+                command(app, "skipToQueueItem", d);
+            }
+        });
+        s.setPlaybackState(new PlaybackStateCompat.Builder().setActions(ACTIONS).setState(PlaybackStateCompat.STATE_NONE, 0, 0f).build());
+        sharedSession = s;
+        return s;
+    }
+
+    // the plugin and Android Auto are both gone: the session goes too
+    public static synchronized void releaseSessionIfUnused() {
+        if (instance != null || MurielAutoMediaService.running || sharedSession == null) return;
+        sharedSession.setActive(false);
+        sharedSession.release();
+        sharedSession = null;
+    }
+
+    static final long ACTIONS = PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE
+            | PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_STOP
+            | PlaybackStateCompat.ACTION_SKIP_TO_NEXT | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+            | PlaybackStateCompat.ACTION_SEEK_TO | PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID
+            | PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH | PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM;
+
+    // A button or a pick from the media session (notification, lock screen, headset, car): to the page. Without the
+    // page (Android Auto started the process, the app is closed) it is kept for when the page is there, and the app
+    // is opened for it. Android 10+ doesn't let an app in the background open itself, so the car also says so.
+    static void command(Context ctx, String action, JSObject extra) {
+        MediaControlsPlugin p = instance;
+        JSObject data = extra != null ? extra : new JSObject();
+        data.put("action", action);
+        if (p != null) {
+            if (STARTS.contains(action)) p.prepareStart();
+            // kept until the page listens, should it not yet (the app is starting)
+            p.notifyListeners("action", data, STARTS.contains(action));
+            return;
+        }
+        if (!STARTS.contains(action)) return;
+        pendingCommand = data;
+        MediaSessionCompat s = sharedSession;
+        if (s != null) {
+            s.setPlaybackState(new PlaybackStateCompat.Builder().setActions(ACTIONS)
+                    .setState(PlaybackStateCompat.STATE_ERROR, 0, 0f)
+                    .setErrorMessage(PlaybackStateCompat.ERROR_CODE_APP_ERROR, ctx.getString(R.string.auto_open_phone))
+                    .build());
+        }
+        try {
+            Intent open = new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            ctx.startActivity(open);
         } catch (Exception ignored) {}
     }
 
@@ -188,19 +300,32 @@ public class MediaControlsPlugin extends Plugin {
     // foreground play (the song stopped again right away). Such a button press may bring the app back into
     // the foreground, so that happens first.
     void start(String action) {
+        prepareStart();
+        send(action, -1);
+    }
+
+    private void prepareStart() {
         if (!playing) {
             playing = true;
             holdLocks();
             refreshNotification();
         }
-        send(action, -1);
     }
 
     @PluginMethod
     public void update(PluginCall call) {
-        title = call.getString("title", "");
-        artist = call.getString("artist", "");
-        album = call.getString("album", "");
+        String newTitle = Objects.toString(call.getString("title", ""), "");
+        String newArtist = Objects.toString(call.getString("artist", ""), "");
+        // another song: the last one's lyrics go
+        if (!newTitle.equals(title) || !newArtist.equals(artist)) {
+            lyricLine = "";
+            lyricNext = "";
+        }
+        title = newTitle;
+        artist = newArtist;
+        album = Objects.toString(call.getString("album", ""), "");
+        favorite = Boolean.TRUE.equals(call.getBoolean("favorite", false));
+        queueIndex = call.getInt("queueIndex", -1);
         durationMs = (long) (call.getDouble("duration", 0.0) * 1000);
         positionMs = (long) (call.getDouble("position", 0.0) * 1000);
         positionAt = System.currentTimeMillis();
@@ -227,21 +352,37 @@ public class MediaControlsPlugin extends Plugin {
         }
 
         session.setMetadata(metadata());
-        session.setPlaybackState(new PlaybackStateCompat.Builder()
-                .setActions(PlaybackStateCompat.ACTION_PLAY | PlaybackStateCompat.ACTION_PAUSE
-                        | PlaybackStateCompat.ACTION_PLAY_PAUSE | PlaybackStateCompat.ACTION_STOP
-                        | PlaybackStateCompat.ACTION_SKIP_TO_NEXT | PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
-                        | PlaybackStateCompat.ACTION_SEEK_TO)
+        PlaybackStateCompat.Builder state = new PlaybackStateCompat.Builder()
+                .setActions(ACTIONS)
                 .setState(nowPlaying ? PlaybackStateCompat.STATE_PLAYING
                                 : loading ? PlaybackStateCompat.STATE_BUFFERING : PlaybackStateCompat.STATE_PAUSED,
                         positionMs, nowPlaying ? rate : 0f)
-                // shuffle goes left of "previous", repeat right of "next"; lit when on
+                // shuffle goes left of "previous", repeat right of "next"; lit when on. The heart comes third: the
+                // phone's player has room for two, Android Auto shows it too.
                 .addCustomAction(new PlaybackStateCompat.CustomAction.Builder(CUSTOM_SHUFFLE,
                         shuffle ? "Shuffle on" : "Shuffle off", shuffle ? R.drawable.ic_shuffle_on : R.drawable.ic_shuffle_off).build())
                 .addCustomAction(new PlaybackStateCompat.CustomAction.Builder(CUSTOM_REPEAT, repeatLabel(), repeatIcon()).build())
-                .build());
+                .addCustomAction(new PlaybackStateCompat.CustomAction.Builder(CUSTOM_FAVORITE,
+                        favorite ? "Remove from favorites" : "Add to favorites",
+                        favorite ? R.drawable.ic_favorite_on : R.drawable.ic_favorite_off).build());
+        // marks the song playing in the car's queue list (its items' ids are their places in the queue)
+        if (queueIndex >= 0) state.setActiveQueueItemId(queueIndex);
+        session.setPlaybackState(state.build());
         session.setActive(true);
         refreshNotification();
+        call.resolve();
+    }
+
+    // The line of the lyrics being sung and the next one (media-controls.js sends them as the song plays)
+    @PluginMethod
+    public void updateLyricLine(PluginCall call) {
+        String line = Objects.toString(call.getString("line", ""), "");
+        String next = Objects.toString(call.getString("next", ""), "");
+        if (!line.equals(lyricLine) || !next.equals(lyricNext)) {
+            lyricLine = line;
+            lyricNext = next;
+            if (session != null && !title.isEmpty()) session.setMetadata(metadata());
+        }
         call.resolve();
     }
 
@@ -405,12 +546,16 @@ public class MediaControlsPlugin extends Plugin {
     }
 
     private MediaMetadataCompat metadata() {
+        boolean lyric = !lyricLine.isEmpty();
         MediaMetadataCompat.Builder b = new MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, artist)
-                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, album)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, lyric ? lyricLine : artist)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, lyric ? (lyricNext.isEmpty() ? artist : lyricNext) : album)
                 .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs);
         if (artwork != null) b.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork);
+        // the car loads the cover at its own size from this; the small picture above is for the phone
+        android.net.Uri artUri = ArtworkProvider.uriFor(getContext(), artworkUrl);
+        if (artUri != null) b.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, artUri.toString());
         return b.build();
     }
 
@@ -660,6 +805,8 @@ public class MediaControlsPlugin extends Plugin {
 
     void shutdown() {
         playing = false;
+        lyricLine = "";
+        lyricNext = "";
         releaseLocks();
         Context ctx = getContext();
         if (session != null) session.setActive(false);
@@ -676,9 +823,10 @@ public class MediaControlsPlugin extends Plugin {
     protected void handleOnDestroy() {
         if (noisyRegistered) { try { getContext().unregisterReceiver(noisy); } catch (Exception ignored) {} noisyRegistered = false; }
         shutdown();
-        if (session != null) session.release();
         artLoader.shutdownNow();
         if (instance == this) instance = null;
+        // Android Auto may still be using it
+        releaseSessionIfUnused();
         super.handleOnDestroy();
     }
 }

@@ -1,0 +1,16 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <!-- Android Auto (auto.MurielAutoMediaService) -->
+    <string name="auto_favorites">Preferiti</string>
+    <string name="auto_playlists">Playlist</string>
+    <string name="auto_recent">Recenti</string>
+    <string name="auto_queue">In coda</string>
+    <string name="auto_shuffle_play">Riproduzione casuale</string>
+    <string name="auto_songs_range">Brani %1$d–%2$d</string>
+    <plurals name="auto_song_count">
+        <item quantity="one">%d brano</item>
+        <item quantity="many">%d brani</item>
+        <item quantity="other">%d brani</item>
+    </plurals>
+    <string name="auto_open_phone">Apri Muriel sul telefono per iniziare l\'ascolto</string>
+</resources>

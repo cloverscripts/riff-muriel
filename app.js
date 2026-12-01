@@ -2233,7 +2233,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       if (updateArr(state.history)) localStorage.setItem('devsize_history', JSON.stringify(state.history));
       if (updateArr(state.favorites)) localStorage.setItem('devsize_favorites', JSON.stringify(state.favorites));
-      if (updateArr(state.queue)) renderQueueView();
+      if (updateArr(state.queue) | updateArr(state.priorityQueue || [])) renderQueueView();
 
       sendStateToServer();
       updateMediaSession();
@@ -3763,7 +3763,100 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   let navigatingBack = false;
 
-  const shuffleBag = { queue: null, played: new Set(), next: [] }; // see pickShuffleIndex
+  // ---- The queue and shuffle the way Spotify does them (queue-order.js) ----
+  // Two queues. state.priorityQueue holds the songs queued by hand (Play next / Add to queue): they play first, in
+  // the order they were queued, and shuffle never touches them. state.queue is the list that was started, in the
+  // order it plays: with shuffle on, a shuffled copy of it; state.queueContext keeps that list in its own order, so
+  // turning shuffle off goes on from the song playing. While a song queued by hand plays (state.playingPriority),
+  // state.queueIndex stays on the last song of the list that played, and the list goes on from there afterwards.
+  const QO = window.MurielQueueOrder;
+  const queuedByHand = new WeakSet();
+  const isQueuedByHand = (t) => !!t && typeof t === 'object' && queuedByHand.has(t);
+  if (!Array.isArray(state.priorityQueue)) state.priorityQueue = [];
+  state.playingPriority = false;
+  // a song of the priority queue (queues saved by older versions had them inside the list)
+  const isPriorityEntry = (t) => isQueuedByHand(t) && !(state.queue || []).includes(t);
+  // the next round of a shuffled list on repeat, picked ahead so it can be prefetched and shown in Up next
+  let plannedRound = null;
+  // the list that was started; queues saved by older versions have none, and use the queue itself
+  function queueContext() {
+    if (Array.isArray(state.queueContext)) return state.queueContext;
+    const seen = new Set();
+    return (state.queue || []).filter(t => t && !isQueuedByHand(t) && !seen.has(t) && seen.add(t));
+  }
+  // My Wave picks its songs at random already, and keeps adding them
+  const shuffleReorders = () => !state.myWaveActive;
+  // Shuffle on or off: only the list is reordered, the priority queue stays as it is
+  function applyQueueShuffle(on) {
+    const q = state.queue || [];
+    if (!q.length || state.queueIndex >= q.length || !shuffleReorders()) return;
+    if (state.queueIndex < 0 && !state.playingPriority) return;
+    const context = queueContext();
+    const args = { queue: q, index: state.queueIndex, context, same: isSameTrack };
+    const r = on ? QO.shuffleOn(args) : QO.shuffleOff(args);
+    state.queueContext = context;
+    state.queue = r.queue;
+    state.queueIndex = r.index;
+    state.queueHistory = [Math.max(0, r.index)];
+    plannedRound = null;
+    state.nextTrackPrefetched = false;
+    updateQueueBadge();
+  }
+  // more songs for the list playing (the rest of an album, My Wave, a radio): with shuffle on they come in a
+  // random order, after what is queued already
+  function extendQueue(tracks) {
+    if (!tracks || !tracks.length) return;
+    if (Array.isArray(state.queueContext)) state.queueContext.push(...tracks);
+    state.queue.push(...(state.isShuffle && shuffleReorders() ? QO.shuffle(tracks.slice()) : tracks));
+  }
+  // the next song of the priority queue that can be played (without taking it), and taking it
+  const peekPriority = () => (state.priorityQueue || []).find(t => !isBlocked(t)) || null;
+  function takePriority() {
+    const p = state.priorityQueue || [];
+    while (p.length) {
+      const t = p.shift();
+      if (!isBlocked(t)) return t;
+    }
+    return null;
+  }
+  // Play next / Add to queue: a copy goes into the priority queue, so the same song in the list stays where it is
+  function queueByHand(track, playNext) {
+    if (!track) return false;
+    if (!state.queue.length || (state.queueIndex < 0 && !state.playingPriority)) {
+      if (playNext) { playTrack(track); return true; }
+      state.queue.push(track);
+      updateQueueBadge();
+      return true;
+    }
+    const entry = Object.assign({}, track);
+    queuedByHand.add(entry);
+    if (!QO.addToPriority(state.priorityQueue, entry, playNext, isSameTrack)) return false;
+    state.nextTrackPrefetched = false;
+    updateQueueBadge();
+    return true;
+  }
+  // a song of the priority queue picked in the queue list: it plays now, and the ones queued before it are dropped
+  function playPriorityAt(i) {
+    const p = state.priorityQueue || [];
+    if (!(i >= 0 && i < p.length)) return;
+    const entry = p[i];
+    p.splice(0, i + 1);
+    state.nextTrackPrefetched = false;
+    playTrack(entry);
+  }
+  // What plays from now on, for Android Auto's queue: the song playing, the priority queue, the rest of the list
+  function upNextList() {
+    return [...(state.currentTrack ? [state.currentTrack] : []), ...QO.upNext(state.queue, state.queueIndex, state.priorityQueue)];
+  }
+  // a place in upNextList() picked (the car's queue): that song plays, from the priority queue or from the list
+  function playUpNextAt(k) {
+    const head = state.currentTrack ? 1 : 0;
+    if (!(k >= head)) return;
+    const at = QO.upNextAt(state.queue, state.queueIndex, state.priorityQueue, k - head);
+    if (!at) return;
+    if ('priority' in at) playPriorityAt(at.priority);
+    else playTrack(state.queue[at.queue], state.queue, at.queue, 'queue');
+  }
 
   // A song that can't be played used to stop a whole playlist. When playing through a list (or after Next)
   // it is skipped instead; several failures in a row (offline, say) still stop.
@@ -3782,7 +3875,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   function skipUnplayable(token, track) {
     if (token !== state.loadToken) return false;
     if (token !== skipOnFailToken) { setTrackLoading(false); return false; }
-    if (state.queue.length < 2 || failStreak >= Math.min(5, state.queue.length - 1)) { failStreak = 0; setTrackLoading(false); return false; }
+    const queued = state.queue.length + (state.priorityQueue || []).length;
+    if (queued < 2 || failStreak >= Math.min(5, queued - 1)) { failStreak = 0; setTrackLoading(false); return false; }
     failStreak++;
     showToast(track && track.title ? Tm('Couldn\'t play "{0}", playing the next one', track.title) : Tm("Couldn't play this song, playing the next one"), 'info');
     setTimeout(() => { if (token === state.loadToken) playNext(); }, 1200);
@@ -3867,23 +3961,40 @@ document.addEventListener('DOMContentLoaded', async () => {
     state.currentTrackContext = context;
     state.currentTrackIndexInContext = startIndex;
 
-    if (queueList) {
-      state.queue = [...queueList];
-      shuffleBag.next = [];
-      if (startIndex >= 0 && startIndex < state.queue.length && isSameTrack(state.queue[startIndex], track)) {
-        state.queueIndex = startIndex;
-      } else {
-        state.queueIndex = state.queue.findIndex(t => isSameTrack(t, track));
-      }
+    // a song of the priority queue: the list stays where it was, and goes on from there after it
+    const fromPriority = !queueList && isPriorityEntry(track);
+    state.playingPriority = fromPriority;
+    if (fromPriority) {
+      // nothing to move
+    } else if (queueList && queueList === state.queue) {
+      // a song picked in the queue itself: play from there, nothing is reordered
+      const was = state.queueIndex;
+      state.queueIndex = startIndex >= 0 && startIndex < state.queue.length && isSameTrack(state.queue[startIndex], track)
+        ? startIndex : QO.find(state.queue, track, isSameTrack);
       if (state.queueIndex === -1) {
-        state.queue.unshift(track);
-        state.queueIndex = 0;
+        state.queueIndex = Math.max(0, Math.min(was + 1, state.queue.length));
+        state.queue.splice(state.queueIndex, 0, track);
       }
       state.queueHistory = [state.queueIndex];
+    } else if (queueList) {
+      let list = [...queueList];
+      let at = startIndex >= 0 && startIndex < list.length && isSameTrack(list[startIndex], track) ? startIndex : QO.find(list, track, isSameTrack);
+      if (at === -1) { list.unshift(track); at = 0; }
+      state.queueContext = list.slice();
+      // with shuffle on, the song tapped plays first and the rest of the list follows in a random order
+      const r = QO.startOrder(list, at, state.isShuffle && context !== 'wave');
+      state.queue = r.queue;
+      state.queueIndex = r.index;
+      plannedRound = null;
+      state.queueHistory = [state.queueIndex];
     } else {
-      const existingIndex = state.queue.findIndex(t => isSameTrack(t, track));
+      // the song at the current place (Next / Previous set it): the same object, so a song that is in the queue
+      // twice plays from the right place
+      let existingIndex = state.queue[state.queueIndex] === track ? state.queueIndex : state.queue.indexOf(track);
+      if (existingIndex === -1) existingIndex = state.queue.findIndex(t => isSameTrack(t, track));
       if (existingIndex === -1) {
         state.queue.push(track);
+        if (Array.isArray(state.queueContext)) state.queueContext.push(track);
         state.queueIndex = state.queue.length - 1;
       } else {
         state.queueIndex = existingIndex;
@@ -6570,7 +6681,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else if (el.nativeAudio && !el.nativeAudio.src && state.currentTrack) {
       const resumeAt = state.queueRestorePosition || 0;
       state.queueRestorePosition = 0;
-      playTrack(state.currentTrack, state.queue, state.queueIndex);
+      // a song queued by hand resumes as one (the list stays where it was)
+      if (state.playingPriority) playTrack(state.currentTrack);
+      else playTrack(state.currentTrack, state.queue, state.queueIndex);
       // playTrack bumps loadToken before its first await: a skip before the song loads must not seek the next one
       const resumeToken = state.loadToken;
       if (resumeAt > 3) {
@@ -6586,59 +6699,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  // Shuffle used to roll any index, the current song included (a third of Nexts in a 3-song queue replayed
-  // it), and never looked at "Play next". Now it plays the Play-next songs first, then songs not heard yet
-  // in this queue, and starts a new round once everything has played.
-  function pickShuffleIndex() {
-    const q = state.queue;
-    if (shuffleBag.queue !== q) { shuffleBag.queue = q; shuffleBag.played = new Set(); }
-    if (q[state.queueIndex]) shuffleBag.played.add(q[state.queueIndex]);
-    while (shuffleBag.next.length) {
-      const i = q.indexOf(shuffleBag.next.shift());
-      if (i >= 0 && i !== state.queueIndex) return i;
-    }
-    // the song chosen (and downloaded) in advance by planShuffleNext
-    const planned = shuffleBag.planned;
-    shuffleBag.planned = null;
-    const pi = planned ? q.indexOf(planned) : -1;
-    if (pi >= 0 && pi !== state.queueIndex && !shuffleBag.played.has(planned)) return pi;
-    if (q.length < 2) return 0;
-    let pool = [];
-    q.forEach((t, i) => { if (i !== state.queueIndex && !shuffleBag.played.has(t) && !isBlocked(t)) pool.push(i); });
-    if (!pool.length) {
-      shuffleBag.played = new Set([q[state.queueIndex]]);
-      q.forEach((t, i) => { if (i !== state.queueIndex && !isBlocked(t)) pool.push(i); });
-    }
-    // everything else is blocked: the queue still moves on
-    if (!pool.length) q.forEach((t, i) => { if (i !== state.queueIndex) pool.push(i); });
-    return pool[Math.floor(Math.random() * pool.length)];
-  }
-
-  // Shuffle picks the next song while this one plays, so it can be downloaded in time: songs are fetched
-  // ahead, and a gap between songs could let iOS suspend Muriel with the screen locked.
-  function planShuffleNext() {
-    const q = state.queue;
-    if (q.length < 2) return null;
-    const pending = shuffleBag.next.find(t => q.indexOf(t) >= 0 && t !== q[state.queueIndex]);
-    if (pending) return pending;
-    if (shuffleBag.planned && q.indexOf(shuffleBag.planned) >= 0 && shuffleBag.planned !== q[state.queueIndex]) return shuffleBag.planned;
-    const played = shuffleBag.queue === q ? shuffleBag.played : new Set();
-    let pool = q.filter((t, i) => i !== state.queueIndex && !played.has(t) && !isBlocked(t));
-    if (!pool.length) pool = q.filter((t, i) => i !== state.queueIndex && !isBlocked(t));
-    if (!pool.length) pool = q.filter((t, i) => i !== state.queueIndex);
-    shuffleBag.planned = pool[Math.floor(Math.random() * pool.length)] || null;
-    return shuffleBag.planned;
-  }
-
-  // With repeat off, the queue plays once: true while the last song of it plays (with shuffle on, the last
-  // one not heard yet). Repeat 'all' starts over instead, and My Wave keeps adding songs.
+  // With repeat off, the queue plays once: true while the last song of it plays. The list is in playing order
+  // (shuffled when shuffle is on), so that is its last song that isn't blocked, with nothing queued by hand left.
+  // Repeat 'all' starts over instead, and My Wave keeps adding songs.
   function queueFinished() {
     const q = state.queue;
     if (state.repeatMode !== 'off' || state.myWaveActive || !q.length) return false;
-    if (!state.isShuffle) return state.queueIndex >= q.length - 1;
-    if (shuffleBag.next.some(t => q.indexOf(t) >= 0 && t !== q[state.queueIndex])) return false;
-    const played = shuffleBag.queue === q ? shuffleBag.played : new Set();
-    return q.every((t, i) => i === state.queueIndex || played.has(t));
+    if (peekPriority()) return false;
+    for (let i = state.queueIndex + 1; i < q.length; i++) {
+      if (!isBlocked(q[i])) return false;
+    }
+    return true;
   }
 
   function recordPlayedIndex(idx) {
@@ -6648,19 +6719,29 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (h.length > 200) h.shift();
   }
 
-  // What plays next, without moving the queue. Shuffle plans its next song the same way playback will,
-  // and repeat-all wraps around to the first playable song.
+  // Repeat on at the end of a shuffled queue: the list again in a new order (Spotify shuffles every round).
+  // Picked once, so the song it starts with is the one prefetched and shown in Up next.
+  function nextShuffleRound() {
+    const cur = state.queue[state.queueIndex];
+    if (plannedRound && plannedRound.queue === state.queue && plannedRound.cur === cur) return plannedRound.order;
+    const order = QO.newRound(queueContext(), cur, isSameTrack);
+    plannedRound = { queue: state.queue, cur, order };
+    return order;
+  }
+  const shuffleRounds = () => state.isShuffle && shuffleReorders();
+
+  // What plays next, without moving the queue: the first song queued by hand, else the next song of the list,
+  // and at its end with repeat on the first one of the list again (of its next shuffled round with shuffle on)
   function peekNextQueueTrack() {
+    const first = peekPriority();
+    if (first) return first;
     const q = state.queue || [];
     if (!q.length || state.queueIndex < 0 || state.queueIndex >= q.length) return null;
-    if (state.isShuffle) {
-      if (q.length < 2) return null;
-      return planShuffleNext();
-    }
     let idx = state.queueIndex + 1;
     while (idx < q.length && isBlocked(q[idx])) idx++;
     if (idx < q.length) return q[idx];
     if (state.repeatMode === 'all') {
+      if (shuffleRounds()) return nextShuffleRound().find(t => !isBlocked(t)) || null;
       idx = 0;
       while (idx < state.queueIndex && isBlocked(q[idx])) idx++;
       if (idx < state.queueIndex) return q[idx];
@@ -6671,18 +6752,30 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Remove one upcoming song from the queue (the Up Next preview), keeping the current song and the
   // history indices pointing at the same songs. Returns what now plays next.
   function removeUpcomingQueueTrack(track) {
+    const pi = (state.priorityQueue || []).indexOf(track);
+    if (pi >= 0) {
+      state.priorityQueue.splice(pi, 1);
+      state.nextTrackPrefetched = false;
+      updateQueueBadge();
+      return peekNextQueueTrack();
+    }
     const q = state.queue || [];
     let idx = q.indexOf(track);
     if (idx < 0) idx = q.findIndex(t => t !== q[state.queueIndex] && isSameTrack(t, track));
     if (idx < 0 || idx === state.queueIndex) return null;
+    const removed = q[idx];
     q.splice(idx, 1);
     if (idx < state.queueIndex) state.queueIndex = Math.max(0, state.queueIndex - 1);
+    // gone from the list too, so turning shuffle off or on doesn't bring it back
+    if (Array.isArray(state.queueContext)) {
+      const c = state.queueContext.indexOf(removed);
+      if (c >= 0) state.queueContext.splice(c, 1);
+    }
     state.queueHistory = (state.queueHistory || [])
       .map(i => (i > idx ? i - 1 : i))
       .filter(i => i >= 0 && i < q.length);
     if (!state.queueHistory.length) state.queueHistory = [Math.max(0, state.queueIndex)];
-    if (Array.isArray(shuffleBag.next)) shuffleBag.next = shuffleBag.next.filter(t => t !== track);
-    if (shuffleBag.planned === track) shuffleBag.planned = null;
+    plannedRound = null;
     state.nextTrackPrefetched = false;
     updateQueueBadge();
     scheduleQueueSave();
@@ -6695,7 +6788,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function playNextSong() {
-    if (state.queue.length === 0) return;
+    if (state.queue.length === 0 && !peekPriority()) return;
 
     if (!state._isNaturalEnding && state.myWaveActive && state.currentTrack) {
       const cur = (el.nativeAudio && typeof el.nativeAudio.currentTime === 'number') ? el.nativeAudio.currentTime : 0;
@@ -6705,11 +6798,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     }
 
-    if (state.isShuffle) {
-      const nextIdx = pickShuffleIndex();
-      state.queueIndex = nextIdx;
-      recordPlayedIndex(nextIdx);
-      playTrack(state.queue[nextIdx]);
+    // the songs queued by hand first, then the list goes on from the last of its songs that played
+    const queued = takePriority();
+    if (queued) {
+      playTrack(queued);
+      updateQueueBadge();
       return;
     }
 
@@ -6727,10 +6820,22 @@ document.addEventListener('DOMContentLoaded', async () => {
         }, done);
         return;
       }
-      nextIdx = 0;
-      while (nextIdx < state.queueIndex && isBlocked(state.queue[nextIdx])) nextIdx++;
+      const round = shuffleRounds() ? nextShuffleRound() : null;
+      if (round && round.length > 1) {
+        // the end of a shuffled list: it starts over in a new order (the song that just ended stays before it,
+        // for Previous)
+        const cur = state.queue[state.queueIndex];
+        state.queue = cur ? [cur, ...round] : round.slice();
+        plannedRound = null;
+        nextIdx = cur ? 1 : 0;
+        while (nextIdx < state.queue.length && isBlocked(state.queue[nextIdx])) nextIdx++;
+        if (nextIdx >= state.queue.length) nextIdx = cur ? 1 : 0;
+        updateQueueBadge();
+      } else {
+        nextIdx = 0;
+        while (nextIdx < state.queueIndex && isBlocked(state.queue[nextIdx])) nextIdx++;
+      }
     }
-    if (shuffleBag.next.length) shuffleBag.next = shuffleBag.next.filter(t => t !== state.queue[nextIdx]);
     state.queueIndex = nextIdx;
     recordPlayedIndex(nextIdx);
     playTrack(state.queue[nextIdx]);
@@ -6740,41 +6845,62 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  // Previous: the song heard before this one. In the list that is the song before it in playing order (shuffled
+  // or not); a song queued by hand that was gone back over goes back to the front of the priority queue, so Next
+  // plays it again. At the start of the list, the song heard before it in another list.
   function playPrev() {
     if (el.nativeAudio && el.nativeAudio.currentTime > 3) {
       el.nativeAudio.currentTime = 0;
       return;
     }
-    {
-      const h = state.playHistory || [];
-      if (h.length) {
-        const prev = h.pop();
-        navigatingBack = true;
-        try { playTrack(prev); } finally { navigatingBack = false; }
-        const prevIdx = state.queue.findIndex(t => t.id === prev.id || isSameTrack(t, prev));
-        if (prevIdx !== -1) state.queueIndex = prevIdx;
+    const q = state.queue || [];
+    const h = state.playHistory || [];
+    const last = h[h.length - 1];
+    const back = (t) => {
+      navigatingBack = true;
+      try { playTrack(t); } finally { navigatingBack = false; }
+    };
+    if (state.playingPriority) {
+      const cur = state.currentTrack;
+      if (cur && isQueuedByHand(cur) && !state.priorityQueue.includes(cur)) state.priorityQueue.unshift(cur);
+      // another song queued by hand played just before
+      if (last && isPriorityEntry(last)) { h.pop(); back(last); return; }
+      // the song of the list that played before it
+      const prev = q[state.queueIndex];
+      if (prev) {
+        if (last && isSameTrack(last, prev)) h.pop();
+        back(prev);
         return;
       }
-    }
-    if (state.queue.length === 0) return;
-
-    const h = state.queueHistory;
-    if (h.length > 1) {
+    } else if (last && isPriorityEntry(last) && state.queueIndex >= 0 && state.queueIndex < q.length) {
+      // a song queued by hand played before this one: back to it, and after it the list goes on from this song
       h.pop();
-      const prevIdx = h[h.length - 1];
-      if (prevIdx >= 0 && prevIdx < state.queue.length) {
-        state.queueIndex = prevIdx;
-        playTrack(state.queue[prevIdx]);
-        return;
-      }
-      h.push(state.queueIndex);
+      state.queueIndex -= 1;
+      back(last);
+      return;
     }
-
-    let prevIdx = state.queueIndex - 1;
-    if (prevIdx < 0) prevIdx = state.queue.length - 1;
-    state.queueIndex = prevIdx;
-    state.queueHistory = [prevIdx];
-    playTrack(state.queue[prevIdx]);
+    if (q.length && state.queueIndex > 0 && state.queueIndex < q.length && !state.playingPriority) {
+      const prevIdx = state.queueIndex - 1;
+      const prev = q[prevIdx];
+      // it is also the last entry of the songs-heard list: taken off, so it isn't gone back to twice
+      if (h.length && isSameTrack(h[h.length - 1], prev)) h.pop();
+      state.queueIndex = prevIdx;
+      back(prev);
+      return;
+    }
+    if (h.length) {
+      const prev = h.pop();
+      // it goes in before the song playing, so Next comes back here
+      if (q.length && state.queueIndex >= 0 && !state.playingPriority) {
+        q.splice(state.queueIndex, 0, prev);
+        plannedRound = null;
+      }
+      back(prev);
+      return;
+    }
+    if (!q.length) return;
+    // the first song and nothing before it: start it over
+    if (el.nativeAudio) el.nativeAudio.currentTime = 0;
   }
 
   if (el.nativeAudio) {
@@ -6848,7 +6974,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       updatePlayPauseButton(true, false);
       // phones warm up the next two songs (staggered) so skipping or a slow network never leaves a gap;
       // the computer looks up only the next one, near the end of this one (prefetchNextQueueTrack, #16)
-      const upcoming = !isPhoneApp ? [] : state.isShuffle ? [planShuffleNext()] : [1, 2].map(ahead => state.queue && state.queue[state.queueIndex + ahead]);
+      // (the queue is in playing order, shuffled or not)
+      const upcoming = !isPhoneApp ? [] : [peekNextQueueTrack(), state.queue && state.queue[state.queueIndex + 2]];
       upcoming.forEach((nextTrack, k) => {
         if (nextTrack && nextTrack.url && nextTrack.platform !== 'local') {
           setTimeout(() => {
@@ -7488,15 +7615,16 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       // the album continues after the song that was clicked; the earlier songs come after the last one
       // (they used to be queued right after it, so Next on track 4 played track 1)
+      const rest = [];
       for (let k = 1; k < tracks.length; k++) {
         const i = (startIdx + k) % tracks.length;
         const cand = resolvedMap.get(i);
         if (!cand) continue;
-        const alreadyInQueue = state.queue.some(q => isSameTrack(q, cand));
-        if (!alreadyInQueue) {
-          state.queue.push(cand);
-        }
+        const alreadyInQueue = state.queue.some(q => isSameTrack(q, cand)) || rest.some(q => isSameTrack(q, cand));
+        if (!alreadyInQueue) rest.push(cand);
       }
+      // with shuffle on, the rest of the album in a random order
+      extendQueue(rest);
       updateQueueBadge();
       if (state.currentView === 'queue') renderQueueView();
 
@@ -8246,6 +8374,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             // the queue as it is now: the rendered list could predate "Play next", and replaying it dropped that song
             currentList = state.queue;
             clickIndex = indexIn(currentList);
+          } else if (context === 'queue-priority') {
+            // a song queued by hand: it plays now, the list stays where it was
+            playPriorityAt(state.priorityQueue.indexOf(track));
+            return;
           }
           playTrack(track, currentList, clickIndex >= 0 ? clickIndex : idx, context);
         });
@@ -8432,27 +8564,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     const isFav = state.favorites.some(f => isSameSong(f, track));
     const items = [
       { label: 'Play', run: () => row.click() },
+      // both go into the priority queue, which plays before the rest of the list and which shuffle leaves as it
+      // is (as on Spotify): Play next at its front, Add to queue at its end
       { label: 'Play next', run: () => {
-        if (!state.queue.length || state.queueIndex < 0) { playTrack(track); return; }
-        // in place: the queue stays the same array, so shuffle's "already heard" list and a My Wave top-up
-        // still loading for it both keep going
-        for (let i = state.queue.length - 1; i > state.queueIndex; i--) {
-          if (isSameTrack(state.queue[i], track)) state.queue.splice(i, 1);
-        }
-        state.queue.splice(state.queueIndex + 1, 0, track);
-        shuffleBag.next.push(track);
-        updateQueueBadge();
-        showToast(Tm('Playing next'), 'success');
+        const playing = state.queue.length && state.queueIndex >= 0;
+        queueByHand(track, true);
+        if (playing) showToast(Tm('Playing next'), 'success');
       } },
       { label: 'Add to queue', run: () => {
-        // only songs still to come count: one that already played is queued again
-        const upcoming = state.queue.findIndex((t, i) => i > state.queueIndex && isSameTrack(t, track));
-        if (upcoming >= 0 || (state.queue[state.queueIndex] && isSameTrack(state.queue[state.queueIndex], track))) {
+        if (!queueByHand(track, false)) {
           showToast(Tm('Already in the queue'), 'info');
           return;
         }
-        state.queue.push(track);
-        updateQueueBadge();
         showToast(Tm('Added to queue'), 'success');
       } },
       ...(songRadioEnabled() ? [{ label: 'Start radio', run: () => startSongRadio([track]) }] : []),
@@ -9089,8 +9212,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  // called on every change to the favorites: Android Auto's lists follow (mobile/media-controls.js)
   function updateFavoritesBadge() {
     if (el.favoritesCount) { el.favoritesCount.textContent = state.favorites.length; el.favoritesCount.hidden = !state.favorites.length; }
+    window.dispatchEvent(new Event('muriel:library'));
   }
 
   const TRACK_SORT_KEYS = { favorites: 'muriel_favorites_sort', playlist: 'muriel_playlist_sort' };
@@ -9216,9 +9341,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   let queueRerender = 0;
+  // what the queue list shows; it is drawn again when this changes
+  const queueViewKey = () => [state.queue.length, state.queueIndex, state.playingPriority ? 1 : 0,
+    (state.priorityQueue || []).map(t => t && t.id).join(',')].join('|');
   function updateQueueBadge() {
     window.dispatchEvent(new Event('muriel:queue'));
-    if (el.queueCount) { el.queueCount.textContent = state.queue.length; el.queueCount.style.display = state.queue.length ? 'inline-block' : 'none'; }
+    const count = state.queue.length + (state.priorityQueue || []).length;
+    if (el.queueCount) { el.queueCount.textContent = count; el.queueCount.style.display = count ? 'inline-block' : 'none'; }
     scheduleQueueSave();
     // an open queue list kept showing the old order after Play next / Add to queue
     if (!queueRerender && (state.currentView === 'queue' || (state.isRightPanelOpen && state.drawerTab === 'queue'))) {
@@ -9226,16 +9355,32 @@ document.addEventListener('DOMContentLoaded', async () => {
         queueRerender = 0;
         const list = el.queueTracksList;
         // a plain skip keeps the same queue (the row highlight follows on its own); only redraw when it changed
-        if (list && (list._renderedQueue !== state.queue || list._renderedLen !== state.queue.length)) renderQueueView();
+        if (list && (list._renderedQueue !== state.queue || list._renderedKey !== queueViewKey())) renderQueueView();
       });
     }
   }
 
+  // The queue as Spotify shows it: "Next in queue" (the songs queued by hand, they play first and shuffle leaves
+  // them as they are), then what comes next from the list, in the order it plays
   function renderQueueView() {
     if (!el.queueTracksList) return;
-    renderTracks(el.queueTracksList, state.queue, 'queue');
+    const priority = state.priorityQueue || [];
+    const pList = document.getElementById('queue-priority-list');
+    const pLabel = document.getElementById('queue-priority-label');
+    const nLabel = document.getElementById('queue-next-label');
+    if (pList) {
+      pList.hidden = !priority.length;
+      if (priority.length) renderTracks(pList, priority.slice(), 'queue-priority');
+      else pList.innerHTML = '';
+    }
+    if (pLabel) pLabel.hidden = !priority.length;
+    const q = state.queue || [];
+    const upcoming = state.currentTrack ? q.slice(Math.max(-1, state.queueIndex) + 1) : q.slice();
+    if (nLabel) nLabel.hidden = !priority.length || !upcoming.length;
+    if (!upcoming.length && priority.length) el.queueTracksList.innerHTML = '';
+    else renderTracks(el.queueTracksList, upcoming, 'queue');
     el.queueTracksList._renderedQueue = state.queue;
-    el.queueTracksList._renderedLen = state.queue.length;
+    el.queueTracksList._renderedKey = queueViewKey();
   }
 
   function updateLocalBadge() {
@@ -9800,6 +9945,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function renderPlaylistsList() {
+    // called on every change to the playlists: Android Auto's lists follow (mobile/media-controls.js)
+    window.dispatchEvent(new Event('muriel:library'));
     renderHomePlaylists();
     if (!el.playlistsList) return;
     el.playlistsList.innerHTML = '';
@@ -11398,7 +11545,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (el.btnNext) el.btnNext.addEventListener('click', playNext);
   if (el.btnPrev) el.btnPrev.addEventListener('click', playPrev);
 
+  // Turning shuffle on reorders what is still to come (the song playing goes on); turning it off goes back to
+  // the list's own order from the song playing. See queue-order.js.
   function setShuffle(on) {
+    const changed = state.isShuffle !== !!on;
     state.isShuffle = !!on;
     localStorage.setItem('muriel_shuffle', state.isShuffle ? '1' : '0');
     if (el.btnShuffle) el.btnShuffle.classList.toggle('active', state.isShuffle);
@@ -11406,7 +11556,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       el.btnTvkShuffle.classList.toggle('active', state.isShuffle);
       el.btnTvkShuffle.setAttribute('aria-pressed', String(state.isShuffle));
     }
-    window.dispatchEvent(new Event('muriel:modes')); // the phone's lock-screen / Dynamic Island buttons follow
+    if (changed) applyQueueShuffle(state.isShuffle);
+    window.dispatchEvent(new Event('muriel:modes')); // the phone's lock-screen / Dynamic Island / Android Auto buttons follow
   }
   if (el.btnShuffle) {
     el.btnShuffle.classList.toggle('active', state.isShuffle);
@@ -11509,6 +11660,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (el.btnClearQueue) {
     el.btnClearQueue.addEventListener('click', () => {
       state.queue = [];
+      state.priorityQueue = [];
+      state.playingPriority = false;
+      state.queueContext = null;
+      plannedRound = null;
       state.queueIndex = -1;
       state.queueHistory = [];
       updateQueueBadge();
@@ -17650,7 +17805,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           return !existingIds.has(cid) && !existingKeys.has(nkey) && !isBlocked(t);
         });
         if (newTracks.length > 0) {
-          state.queue.push(...newTracks);
+          extendQueue(newTracks);
           updateQueueBadge();
           renderQueueView();
           return true;
@@ -20115,7 +20270,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         queue: state.queue,
         queueIndex: state.queueIndex,
         currentTrack: state.currentTrack,
-        position
+        position,
+        // the list in its own order (for turning shuffle off), mostly as positions in the queue
+        context: QO.packContext(state.queue, state.queueContext),
+        // the songs queued by hand, played before the rest of the list (and whether one of them is playing)
+        priority: state.priorityQueue || [],
+        playingPriority: !!state.playingPriority,
       }));
     } catch (e) {}
   }
@@ -20133,12 +20293,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch (e) {}
     if (!saved || !Array.isArray(saved.queue) || saved.queue.length === 0) return;
     if (state.currentTrack) return;
+    const playingPriority = !!saved.playingPriority && !!saved.currentTrack && typeof saved.currentTrack === 'object';
     state.queue = saved.queue;
-    state.queueIndex = Number.isInteger(saved.queueIndex) && saved.queueIndex >= 0 && saved.queueIndex < saved.queue.length
+    state.queueIndex = Number.isInteger(saved.queueIndex) && saved.queueIndex >= (playingPriority ? -1 : 0) && saved.queueIndex < saved.queue.length
       ? saved.queueIndex
       : 0;
-    state.queueHistory = [state.queueIndex];
-    const track = saved.currentTrack && typeof saved.currentTrack === 'object' ? saved.currentTrack : state.queue[state.queueIndex];
+    state.queueHistory = [Math.max(0, state.queueIndex)];
+    state.queueContext = QO.unpackContext(state.queue, saved.context);
+    state.priorityQueue = (Array.isArray(saved.priority) ? saved.priority : []).filter((t) => t && typeof t === 'object');
+    state.priorityQueue.forEach((t) => queuedByHand.add(t));
+    // queues saved by older versions had the songs queued by hand inside the list: the ones still to come move over
+    if (Array.isArray(saved.byHand)) {
+      const at = new Set(saved.byHand);
+      const moved = [];
+      const cur = state.queue[state.queueIndex];
+      state.queue = state.queue.filter((t, i) => {
+        if (!at.has(i) || i <= state.queueIndex || !t || typeof t !== 'object') return true;
+        queuedByHand.add(t);
+        moved.push(t);
+        return false;
+      });
+      state.queueIndex = Math.max(0, state.queue.indexOf(cur));
+      state.priorityQueue.push(...moved);
+    }
+    let track = saved.currentTrack && typeof saved.currentTrack === 'object' ? saved.currentTrack : state.queue[state.queueIndex];
+    if (playingPriority) {
+      // a song queued by hand was playing: it resumes as one
+      queuedByHand.add(track);
+      state.playingPriority = true;
+    } else if (track && isSameTrack(track, state.queue[state.queueIndex])) {
+      // the queue's own object, so the song resumes from its place in the queue
+      track = state.queue[state.queueIndex];
+    }
     state.queueRestorePosition = Number(saved.position) || 0;
     state.currentTrack = track || null;
     if (state.currentTrack) updateNowPlayingUI(state.currentTrack);
@@ -20937,10 +21123,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       const seed = state.currentTrack && isSameTrack(state.currentTrack, list[0]) ? state.currentTrack : list[0];
       seed._radio = r.id;
       if (seed === state.currentTrack) {
-        state.queue = [seed, ...tracks];
+        state.queueContext = [seed, ...tracks];
+        state.queue = QO.startOrder(state.queueContext, 0, state.isShuffle).queue;
         state.queueIndex = 0;
         state.queueHistory = [0];
-        shuffleBag.next = []; shuffleBag.queue = state.queue;
+        plannedRound = null;
         updateQueueBadge();
       } else {
         playTrack(seed, [seed, ...tracks], 0);
@@ -20960,7 +21147,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     r.loading = false;
     if (activeSongRadio() !== r) return;
     if (!more.length) { r.exhausted = true; return; }
-    state.queue.push(...more);
+    extendQueue(more);
     updateQueueBadge();
   }
   // "Radio · <song>" above the queue while a radio plays
@@ -21446,12 +21633,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     audio: el.nativeAudio,
     base: () => `http://127.0.0.1:${state.serverPort}`,
     thumb: (t) => getTrackThumbUrl(t),
-    playTrack: (track, list, index) => playTrack(track, list || null, typeof index === 'number' ? index : -1),
+    // context: 'playlist', 'favorites', 'history', 'queue'... (as the app's own lists pass it), or none
+    playTrack: (track, list, index, context) => playTrack(track, list || null, typeof index === 'number' ? index : -1, context || null),
     togglePlay: () => togglePlayPause(),
     next: () => playNext(),
     prev: () => playPrev(),
     seek: (sec) => { if (isFinite(sec)) el.nativeAudio.currentTime = Math.max(0, sec); },
-    toggleShuffle: () => { if (el.btnShuffle) el.btnShuffle.click(); return state.isShuffle; },
+    toggleShuffle: () => { setShuffle(!state.isShuffle); return state.isShuffle; },
+    setShuffle: (on) => { setShuffle(!!on); return state.isShuffle; },
+    // Shuffle play (a playlist's Shuffle button, Android Auto): shuffle on, starting on a random song of the list
+    shufflePlay(list, context) {
+      if (!Array.isArray(list) || !list.length) return;
+      setShuffle(true);
+      const i = Math.floor(Math.random() * list.length);
+      playTrack(list[i], list, i, context || null);
+    },
     toggleRepeat: () => { if (el.btnRepeat) el.btnRepeat.click(); return state.repeatMode; },
     isFavorite: (t) => state.favorites.some((f) => isSameSong(f, t)),
     toggleFavorite: (t) => { toggleFavoriteTrack(t); window.dispatchEvent(new Event('muriel:library')); return state.favorites.some((f) => isSameSong(f, t)); },
@@ -21472,13 +21668,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       return true;
     },
     removeFromPlaylist(id, track) { const pl = state.playlists.find((p) => p.id === id); if (pl) { pl.tracks = pl.tracks.filter((t) => !isSameTrack(t, track)); savePlaylists(); } },
-    playNextInQueue(track) {
-      const at = Math.max(0, state.queueIndex + 1);
-      state.queue.splice(at, 0, track);
-      updateQueueBadge();
-      window.dispatchEvent(new Event('muriel:queue'));
-    },
-    addToQueue(track) { state.queue.push(track); updateQueueBadge(); window.dispatchEvent(new Event('muriel:queue')); },
+    playNextInQueue(track) { return queueByHand(track, true); },
+    addToQueue(track) { return queueByHand(track, false); },
+    // a song queued by hand (Play next / Add to queue)
+    isQueuedByHand: (t) => isQueuedByHand(t),
+    // what plays from now on (the song playing, the songs queued by hand, the rest of the list), and playing one
+    upNext: () => upNextList(),
+    playUpNext: (k) => playUpNextAt(k),
     isSameTrack: (a, b) => isSameTrack(a, b),
     formatDuration: (s) => formatDuration(s),
     toast: (msg, kind) => showToast(msg, kind),
