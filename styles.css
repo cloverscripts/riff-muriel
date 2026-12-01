@@ -8488,6 +8488,13 @@ body.perf .art-in { animation: none; }
 #drawer-queue .track-row { padding: 8px 10px; gap: 12px; }
 #drawer-queue .track-row-index { display: none; }
 #drawer-queue .track-row-thumb { width: 40px; height: 40px; }
+/* the queue's two parts: "Next in queue" (songs queued by hand, played first) and what comes next from the list */
+.queue-section-label {
+  margin: 12px 0 4px; font-size: calc(12px * var(--font-scale, 1)); font-weight: 700; letter-spacing: .02em;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.queue-section-label[hidden], #queue-priority-list[hidden] { display: none; }
+#queue-priority-label { color: var(--md-sys-color-primary); }
 
 /* Player bar: give the track title room */
 .playbar { grid-template-columns: minmax(280px, 1fr) minmax(320px, 600px) minmax(280px, 1fr) !important; }

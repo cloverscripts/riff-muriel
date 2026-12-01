@@ -34,7 +34,8 @@ android {
         release {
             if (System.getenv("MURIEL_KEYSTORE")) signingConfig signingConfigs.release
             minifyEnabled false
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            // Android Gradle Plugin 9 no longer accepts 'proguard-android.txt' (minify is off, so this file isn't used anyway)
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 }
@@ -63,6 +64,18 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
+
+// The web part (app.js and the rest) is made again and copied into the APK before every build
+// (mobile/sync-android.mjs), so a build from Android Studio never ships an older copy of it. Needs Node.js.
+// CI makes it in its own steps (android.yml); MURIEL_SKIP_WEB_SYNC=1 skips it here too.
+def syncMurielWeb = tasks.register('syncMurielWeb', Exec) {
+    group = 'build'
+    description = 'Builds the web bundle and copies it into the Android project'
+    workingDir rootProject.file('..')
+    commandLine 'node', 'mobile/sync-android.mjs'
+    onlyIf { !System.getenv('CI') && !System.getenv('MURIEL_SKIP_WEB_SYNC') }
+}
+tasks.named('preBuild') { dependsOn syncMurielWeb }
 
 try {
     def servicesJSON = file('google-services.json')
